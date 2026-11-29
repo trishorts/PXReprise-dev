@@ -1,0 +1,280 @@
+using System.Globalization;
+using MassSpectrometry;
+using Omics.Modifications;
+using Proteomics;
+using PXReprise.Bundle;
+using Quantification.PtmQtl;
+using UsefulProteomicsDatabases;
+
+namespace PXReprise.Runner;
+
+/// <summary>Which library entries carrying a biological modification the DIA trial admits, from the DDA PSMs that
+/// built the library (ptmQtl G70; D7's analogue: DIA does not localize an entry again).</summary>
+public enum LibraryLocalization
+{
+    /// <summary>Some level-1 PSM, and none at 2A, 3, 4 or 5: the position was never in doubt.</summary>
+    Strict,
+
+    /// <summary>Some level-1 PSM, and none at 2A: levels 3 to 5 (two or more ambiguities at once) are admitted.</summary>
+    Loose,
+
+    /// <summary>Every entry, unchecked: for a search whose library has no ambiguity counts. Never for a reported result.</summary>
+    Unchecked,
+}
+
+/// <summary>ptmQtl's DIA trial (D93, route B): one MetaMorpheus DIA search's precursor table read as the observations
+/// the ptmQtl engines take, with occupancy computed by the engine itself, never stored.</summary>
+/// <remarks>
+/// <para><b>Rows (S7 for DIA, proposed in G70).</b> A target precursor (<c>T</c>) whose run and global q-values are both at
+/// or below <see cref="QValue"/>, as the search applied them. Decoy, entrapment and contaminant rows never enter.</para>
+/// <para><b>Depth (D40 for DIA, proposed in G70).</b> Each run's target precursor rows that pass, at any protein and any
+/// localization.</para>
+/// <para><b>Observations.</b> One per run and full sequence: its charges' quantities summed, as a peptidoform's charges
+/// are summed in DDA. A charge without a quantity adds nothing; with none, the observation is identified, not
+/// quantified. One protein accession only (as S7 reads PSMs), its base sequence found exactly once in that protein in
+/// the search's databases, which give its start, end and previous residue.</para>
+/// <para><b>Localization.</b> An entry carrying a biological modification enters under <see cref="LibraryLocalization"/>,
+/// read from the library's ambiguity counts; an entry they do not list has no evidence and is left out. Entries of one
+/// peptide whose modifications have the same chemical formulas, with the biological ones at other positions (positional
+/// isomers, phosphorylation on S and on T included), are all left out: DIA may give one peak to both.</para>
+/// <para><b>Occupancy (D93 B).</b> mzLib's <see cref="SiteOccupancyCalculator"/> over the observations, per run, written as
+/// the stored cells the engines read: a site covered with its modified form never seen is a covered-zero, as
+/// MetaMorpheus writes from 1.1.13 on. S2c's site rule applies; S2d and S2e are not applied in the trial.</para>
+/// </remarks>
+public static class PtmQtlDia
+{
+    /// <summary>The run and global q-value a precursor row must reach (D82's comparison: at or below).</summary>
+    public const double QValue = 0.01;
+
+    /// <summary>The trial's identification filter, as the run record states it.</summary>
+    public const string Filter = "DIA precursor: QValue_Precursor_Run <= 0.01 AND QValue_Precursor_Global <= 0.01, target rows";
+
+    /// <summary>The ambiguity levels MetaMorpheus writes, in the counts file's column order.</summary>
+    public static readonly IReadOnlyList<string> Levels = ["1", "2A", "2B", "2C", "2D", "3", "4", "5"];
+
+    /// <summary>One library entry's DDA PSMs at 1 %, by ambiguity level.</summary>
+    public sealed record AmbiguityCounts(IReadOnlyDictionary<string, long> ByLevel)
+    {
+        private long At(string level) => ByLevel.GetValueOrDefault(level);
+
+        /// <summary>Whether the entry enters under the rule.</summary>
+        public bool Admits(LibraryLocalization rule) => rule switch
+        {
+            LibraryLocalization.Strict => At("1") > 0 && At("2A") == 0 && At("3") == 0 && At("4") == 0 && At("5") == 0,
+            LibraryLocalization.Loose => At("1") > 0 && At("2A") == 0,
+            _ => true,
+        };
+    }
+
+    /// <summary>The library's ambiguity counts (<c>full_sequence</c>, then one column per level, as
+    /// <c>level_1</c> ... <c>level_5</c>), by full sequence.</summary>
+    public static Dictionary<string, AmbiguityCounts> ReadAmbiguity(string path)
+    {
+        using var reader = new StreamReader(path);
+        var header = (reader.ReadLine() ?? throw new RunnerException($"{path} is empty")).TrimStart('﻿').Split('\t');
+        var full = Array.IndexOf(header, "full_sequence");
+        if (full < 0) throw new RunnerException($"{path} has no full_sequence column");
+        var columns = Levels.Select(l => (Level: l, Index: Array.IndexOf(header, $"level_{l}"))).ToList();
+        if (columns.FirstOrDefault(c => c.Index < 0) is { Level: { } missing })
+            throw new RunnerException($"{path} has no level_{missing} column");
+        var result = new Dictionary<string, AmbiguityCounts>(StringComparer.Ordinal);
+        while (reader.ReadLine() is { } line)
+        {
+            if (line.Length == 0) continue;
+            var f = line.Split('\t');
+            result[f[full]] = new AmbiguityCounts(columns.ToDictionary(c => c.Level,
+                c => long.Parse(f[c.Index], NumberStyles.Integer, CultureInfo.InvariantCulture), StringComparer.Ordinal));
+        }
+        return result;
+    }
+
+    /// <summary>Each target protein's sequence by accession, from the search's databases (FASTA or UniProt XML).</summary>
+    /// <exception cref="RunnerException">Two databases give one accession different sequences.</exception>
+    public static Dictionary<string, string> ReadProteins(IEnumerable<string> databases)
+    {
+        var sequences = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var path in databases)
+        {
+            var lower = path.ToLowerInvariant();
+            // maxHeterozygousVariants: 0 applies no sequence variant, so each entry is one protein under its own accession.
+            List<Protein> proteins = lower.EndsWith(".xml") || lower.EndsWith(".xml.gz")
+                ? ProteinDbLoader.LoadProteinXML(path, generateTargets: true, DecoyType.None, Array.Empty<Modification>(), false,
+                    modTypesToExclude: null, out _, maxThreads: 1, maxHeterozygousVariants: 0)
+                : ProteinDbLoader.LoadProteinFasta(path, generateTargets: true, DecoyType.None, false, out _, maxThreads: 1);
+            foreach (var p in proteins)
+            {
+                if (sequences.TryGetValue(p.Accession, out var known) && known != p.BaseSequence)
+                    throw new RunnerException($"{p.Accession} has two sequences in the search's databases ({path}), so its peptides' positions cannot be told");
+                sequences[p.Accession] = p.BaseSequence;
+            }
+        }
+        return sequences;
+    }
+
+    /// <summary>The MetaMorpheus release a search's <c>results.txt</c> names on its first line, or null when it names none.</summary>
+    public static string? EngineVersion(string resultsTxt)
+    {
+        var first = File.ReadLines(resultsTxt).FirstOrDefault() ?? "";
+        const string prefix = "MetaMorpheus: version ";
+        return first.StartsWith(prefix, StringComparison.Ordinal) && Version.TryParse(first[prefix.Length..].Trim(), out var v) ? v.ToString() : null;
+    }
+
+    /// <summary>The databases a search's <c>results.txt</c> says it loaded (their <c>Path:</c> lines), in order.</summary>
+    public static List<string> Databases(string resultsTxt) =>
+        File.ReadLines(resultsTxt).Select(l => l.Trim()).Where(l => l.StartsWith("Path: ", StringComparison.Ordinal))
+            .Select(l => l["Path: ".Length..].Trim()).Distinct(StringComparer.Ordinal).ToList();
+
+    /// <summary>One precursor row as the trial reads it: the reader's own record, reduced to what is used.</summary>
+    public sealed record PrecursorRow(string FileName, string FullSequence, string BaseSequence, int Charge, string ProteinAccession,
+        string Label, double RunQValue, double GlobalQValue, double? Quantity, PrecursorQuantityKind? Kind);
+
+    /// <summary>A search's precursor table, through mzLib's reader (the released contract for MetaMorpheus 1.1.16's table).</summary>
+    public static List<PrecursorRow> ReadPrecursors(string path)
+    {
+        var file = new global::Readers.DiaPrecursorFile(path);
+        file.LoadResults();
+        return file.Results.Select(r => new PrecursorRow(r.FileName, r.FullSequence, r.BaseSequence, r.PrecursorCharge, r.ProteinAccession,
+            r.Label, r.QValuePrecursorRun, r.QValuePrecursorGlobal, r.PrecursorQuantity, r.QuantityState)).ToList();
+    }
+
+    private static void Count(Dictionary<string, long> counts, string reason, long n = 1) => counts[reason] = counts.GetValueOrDefault(reason) + n;
+
+    /// <summary>A run's key: its file name without the extension.</summary>
+    public static string RunOf(string fileName) => Path.GetFileNameWithoutExtension(fileName);
+
+    /// <summary>The trial's dataset (see the class remarks), and what each step left out.</summary>
+    /// <param name="ambiguity">The library's ambiguity counts; required unless <paramref name="rule"/> is
+    /// <see cref="LibraryLocalization.Unchecked"/>.</param>
+    /// <param name="engineVersion">The search's MetaMorpheus release.</param>
+    /// <param name="protease">The protease the library's peptides were cut with, for S2c (D60).</param>
+    public static (PtmQtlDataset Dataset, Dictionary<string, long> Counts) Read(string datasetId, string species, IReadOnlyList<PrecursorRow> rows,
+        IReadOnlyDictionary<string, string> proteins, IReadOnlyDictionary<string, AmbiguityCounts>? ambiguity, LibraryLocalization rule,
+        string engineVersion, string protease = "trypsin")
+    {
+        if (rule != LibraryLocalization.Unchecked && ambiguity is null)
+            throw new RunnerException($"{datasetId}: the {rule} localization rule needs the library's ambiguity counts");
+        if (!Version.TryParse(engineVersion, out _))
+            throw new RunnerException($"{datasetId}: '{engineVersion}' is not a MetaMorpheus release");
+        if (!PtmQtlRules.S2cProteases.TryGetValue(protease, out var cuts))
+            throw new RunnerException($"{datasetId}: S2c is defined only for a protease that cuts after K or R; '{protease}' is not one (D60)");
+
+        var counts = new Dictionary<string, long>(StringComparer.Ordinal) { ["precursor rows"] = rows.Count };
+        var depth = new Dictionary<string, long>(StringComparer.Ordinal);
+        var passing = new List<PrecursorRow>();
+        foreach (var r in rows)
+        {
+            if (r.Label != "T") { Count(counts, $"rows left out: label {r.Label}"); continue; }
+            if (!(r.RunQValue <= QValue && r.GlobalQValue <= QValue)) { Count(counts, "rows left out: run or global q-value above 0.01"); continue; }
+            var run = RunOf(r.FileName);
+            depth[run] = depth.GetValueOrDefault(run) + 1;
+            passing.Add(r);
+        }
+        counts["rows passing (depth)"] = passing.Count;
+
+        // Positional isomers: entries of one base sequence whose modifications have the same chemical formulas, with the
+        // biological ones at other places. By formula, not name: phosphorylation on S and on T are one mass, so one peak.
+        // A modification whose formula does not resolve keys by its name.
+        string Isomers(string full)
+        {
+            var (bases, mods) = PtmQtlRules.Parse(full);
+            var formulas = PtmQtlRules.FormulaForm(full)?.Split(';').Skip(1).Select(p => p[(p.IndexOf(':') + 1)..]);
+            if (formulas is null) Count(counts, "positional isomer check: a formula does not resolve (keyed by name)");
+            return bases + "|" + string.Join(";", (formulas ?? mods.Select(m => m.Name)).Order(StringComparer.Ordinal));
+        }
+        string Places(string full) => string.Join(";", PtmQtlRules.Parse(full).Modifications.Where(m => PtmQtlCore.IsBiological(m.Name))
+            .Select(m => m.Position).Order());
+        bool Biological(string full) => PtmQtlRules.Parse(full).Modifications.Any(m => PtmQtlCore.IsBiological(m.Name));
+        var fulls = passing.Select(r => r.FullSequence).Distinct(StringComparer.Ordinal).ToList();
+        var isomeric = fulls.Where(Biological).GroupBy(Isomers, StringComparer.Ordinal)
+            .Where(g => g.Select(Places).Distinct(StringComparer.Ordinal).Count() > 1).ToList();
+        var isomer = isomeric.SelectMany(g => g).ToHashSet(StringComparer.Ordinal);
+        counts["positional isomer groups (left out)"] = isomeric.Count;
+
+        // One decision per full sequence, so that every run of an entry enters or none does.
+        var admitted = new Dictionary<string, (string Protein, int Start, int End, char? Previous)?>(StringComparer.Ordinal);
+        foreach (var g in passing.GroupBy(r => r.FullSequence, StringComparer.Ordinal))
+        {
+            var full = g.Key;
+            string? reason = null;
+            var accessions = g.SelectMany(r => r.ProteinAccession.Split('|', StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.Ordinal).ToList();
+            var baseSequence = g.First().BaseSequence;
+            if (Biological(full))
+            {
+                if (isomer.Contains(full)) reason = "a positional isomer of another entry";
+                else if (ambiguity is not null && rule != LibraryLocalization.Unchecked)
+                {
+                    if (!ambiguity.TryGetValue(full, out var a) || a.ByLevel.Values.Sum() == 0) reason = "no DDA ambiguity evidence";
+                    else if (!a.Admits(rule)) reason = $"the {rule.ToString().ToLowerInvariant()} localization rule";
+                }
+            }
+            (string, int, int, char?)? place = null;
+            if (reason is null)
+            {
+                if (accessions.Count != 1) reason = "several protein accessions";
+                else if (!proteins.TryGetValue(accessions[0], out var sequence)) reason = "accession not in the search's databases";
+                else
+                {
+                    var at = sequence.IndexOf(baseSequence, StringComparison.Ordinal);
+                    if (at < 0) reason = "base sequence not in its protein";
+                    else if (sequence.IndexOf(baseSequence, at + 1, StringComparison.Ordinal) >= 0) reason = "base sequence twice in its protein";
+                    else place = (accessions[0], at + 1, at + baseSequence.Length, at > 0 ? (char?)sequence[at - 1] : null);
+                }
+            }
+            if (reason is not null) Count(counts, $"entries left out: {reason}");
+            admitted[full] = place;
+        }
+        counts["entries admitted"] = admitted.Values.Count(v => v is not null);
+
+        var observations = new List<PeptidoformObservation>();
+        foreach (var g in passing.GroupBy(r => (Run: RunOf(r.FileName), r.FullSequence)).OrderBy(g => g.Key.Run, StringComparer.Ordinal)
+                     .ThenBy(g => g.Key.FullSequence, StringComparer.Ordinal))
+        {
+            if (admitted[g.Key.FullSequence] is not { } p) continue;
+            var quantified = g.Where(r => r.Quantity is > 0 && double.IsFinite(r.Quantity.Value) && r.Kind is null or PrecursorQuantityKind.Value).ToList();
+            var intensity = quantified.Count > 0 ? quantified.Sum(r => r.Quantity!.Value) : double.NaN;
+            if (g.Select(r => r.Charge).Distinct().Count() < g.Count())
+                throw new RunnerException($"{datasetId}: '{g.Key.FullSequence}' has one charge twice in run {g.Key.Run}");
+            observations.Add(new PeptidoformObservation(g.Key.Run, g.Key.FullSequence, p.Protein, p.Start, p.End, intensity, p.Previous));
+        }
+        counts["observations"] = observations.Count;
+        counts["observations not quantified"] = observations.Count(o => double.IsNaN(o.Intensity));
+
+        // D93 B: the engine's own cells, as the stored cells the engines read. A protein N-terminal site is one whose
+        // modification sits before a peptide's first residue (mzLib takes such a site only at the protein N-terminus).
+        var nterms = new HashSet<(string, int, string)>();
+        foreach (var o in observations)
+            foreach (var m in PtmQtlRules.Parse(o.FullSequence).Modifications.Where(m => m.Position == 0))
+                nterms.Add((o.ProteinAccession, o.StartResidue, PtmQtlCore.IdWithMotif(m.Name)));
+        var cells = SiteOccupancyCalculator.Calculate(observations, PtmQtlCore.IsBiological);
+        var stored = cells.Select(c =>
+        {
+            var idm = PtmQtlCore.IdWithMotif(c.Site.Modification);
+            var state = c.State switch
+            {
+                OccupancyState.Quantified => "quantified",
+                OccupancyState.Floor => "floor",
+                OccupancyState.CountOnly => "count_only",
+                OccupancyState.NotDetected => "covered_zero",
+                _ => throw new RunnerException($"occupancy state {c.State} is not one ptmQtl S1 knows"),
+            };
+            return new StoredOccupancyCell(c.Run, c.Site.ProteinAccession, c.Site.Position, c.Site.Residue,
+                nterms.Contains((c.Site.ProteinAccession, c.Site.Position, idm)) ? "protein_n_term" : "residue", idm, state,
+                c.Fraction, c.ModifiedIntensity, c.CoveringIntensity, c.UnmodifiedQuantified);
+        }).ToList();
+        foreach (var s in stored.GroupBy(c => c.State)) counts[$"occupancy cells: {s.Key}"] = s.LongCount();
+
+        var gate = new PtmQtlRules.S2cGate(protease, "Full", null, Lifted: false, cuts);
+        var excluded = PtmQtlRules.BlockedSites(observations, gate);
+        counts["S2c sites"] = excluded.Count;
+
+        var runToSample = depth.Keys.ToDictionary(r => r, r => r, StringComparer.Ordinal);
+        var dataset = new PtmQtlDataset(datasetId, species, observations, stored, runToSample, new Dictionary<string, string>(), Enriched: false)
+        {
+            IdentificationFilter = Filter,
+            TargetPsms = depth,
+            SearchEngineVersion = engineVersion,
+            Excluded = excluded,
+        };
+        return (dataset, counts);
+    }
+}
