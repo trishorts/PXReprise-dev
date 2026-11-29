@@ -92,10 +92,12 @@ public static class PtmQtlDia
         return result;
     }
 
-    /// <summary>Each target protein's sequence by accession, from the search's databases (FASTA or UniProt XML).</summary>
-    /// <exception cref="RunnerException">Two databases give one accession different sequences.</exception>
-    public static Dictionary<string, string> ReadProteins(IEnumerable<string> databases)
+    /// <summary>Each target protein's sequence by accession, from the search's databases (FASTA or UniProt XML). An
+    /// accession two entries give different sequences (a human keratin also in the contaminant panel) has no sequence
+    /// here and is named in <paramref name="conflicting"/>: its peptides' positions cannot be told.</summary>
+    public static Dictionary<string, string> ReadProteins(IEnumerable<string> databases, out HashSet<string> conflicting)
     {
+        conflicting = new HashSet<string>(StringComparer.Ordinal);
         var sequences = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var path in databases)
         {
@@ -107,8 +109,13 @@ public static class PtmQtlDia
                 : ProteinDbLoader.LoadProteinFasta(path, generateTargets: true, DecoyType.None, false, out _, maxThreads: 1);
             foreach (var p in proteins)
             {
+                if (conflicting.Contains(p.Accession)) continue;
                 if (sequences.TryGetValue(p.Accession, out var known) && known != p.BaseSequence)
-                    throw new RunnerException($"{p.Accession} has two sequences in the search's databases ({path}), so its peptides' positions cannot be told");
+                {
+                    conflicting.Add(p.Accession);
+                    sequences.Remove(p.Accession);
+                    continue;
+                }
                 sequences[p.Accession] = p.BaseSequence;
             }
         }
@@ -153,7 +160,7 @@ public static class PtmQtlDia
     /// <param name="protease">The protease the library's peptides were cut with, for S2c (D60).</param>
     public static (PtmQtlDataset Dataset, Dictionary<string, long> Counts) Read(string datasetId, string species, IReadOnlyList<PrecursorRow> rows,
         IReadOnlyDictionary<string, string> proteins, IReadOnlyDictionary<string, AmbiguityCounts>? ambiguity, LibraryLocalization rule,
-        string engineVersion, string protease = "trypsin")
+        string engineVersion, string protease = "trypsin", IReadOnlySet<string>? conflicting = null)
     {
         if (rule != LibraryLocalization.Unchecked && ambiguity is null)
             throw new RunnerException($"{datasetId}: the {rule} localization rule needs the library's ambiguity counts");
@@ -217,6 +224,7 @@ public static class PtmQtlDia
             string? unplaced = null;
             (string, int, int, char?)? place = null;
             if (accessions.Count != 1) unplaced = "several protein accessions";
+            else if (conflicting?.Contains(accessions[0]) == true) unplaced = "accession with two sequences in the search's databases";
             else if (!proteins.TryGetValue(accessions[0], out var sequence)) unplaced = "accession not in the search's databases";
             else
             {

@@ -230,7 +230,18 @@ public class PtmQtlDiaTests
             File.WriteAllLines(results, ["MetaMorpheus: version 1.1.16", "Databases loaded:", $"\t\tPath: {fasta}"]);
             Assert.That(PtmQtlDia.EngineVersion(results), Is.EqualTo("1.1.16"));
             Assert.That(PtmQtlDia.Databases(results), Is.EqualTo(new[] { fasta }));
-            Assert.That(PtmQtlDia.ReadProteins(PtmQtlDia.Databases(results)), Is.EquivalentTo(new Dictionary<string, string> { ["P1"] = Proteins["P1"] }));
+            Assert.That(PtmQtlDia.ReadProteins(PtmQtlDia.Databases(results), out var conflicting), Is.EquivalentTo(new Dictionary<string, string> { ["P1"] = Proteins["P1"] }));
+            Assert.That(conflicting, Is.Empty);
+
+            // An accession two databases give different sequences (a keratin in the human and contaminant databases) has none.
+            var contaminants = Path.Combine(dir.FullName, "contaminants.fasta");
+            File.WriteAllLines(contaminants, [">sp|P1|ONE_CONT One", "MKWWWK", ">sp|P2|TWO_HUMAN Two", Proteins["P2"]]);
+            Assert.That(PtmQtlDia.ReadProteins([fasta, contaminants], out conflicting).Keys, Is.EquivalentTo(new[] { "P2" }));
+            Assert.That(conflicting, Is.EquivalentTo(new[] { "P1" }));
+            var (twoSequences, leftOut) = PtmQtlDia.Read("DIA1", "Homo sapiens", [R("r1", A0, "P1", 10)], new Dictionary<string, string>(), null,
+                LibraryLocalization.Unchecked, "1.1.16", conflicting: conflicting);
+            Assert.That(twoSequences.Observations, Is.Empty);
+            Assert.That(leftOut["entries left out: accession with two sequences in the search's databases"], Is.EqualTo(1));
 
             File.WriteAllLines(results, ["MetaMorpheus: version Not a release version."]);
             Assert.That(PtmQtlDia.EngineVersion(results), Is.Null);

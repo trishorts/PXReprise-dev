@@ -49,10 +49,11 @@ try
 {
     var started = DateTime.UtcNow;
     var rows = PtmQtlDia.ReadPrecursors(precursorsPath);
-    var proteins = PtmQtlDia.ReadProteins(databases);
+    var proteins = PtmQtlDia.ReadProteins(databases, out var conflicting);
     var ambiguity = ambiguityPath is null ? null : PtmQtlDia.ReadAmbiguity(ambiguityPath);
     var (data, counts) = PtmQtlDia.Read(dataset, One("--species") ?? "Homo sapiens", rows, proteins, ambiguity, rule.Value, engineVersion,
-        One("--protease") ?? "trypsin");
+        One("--protease") ?? "trypsin", conflicting);
+    counts["accessions with two sequences in the databases"] = conflicting.Count;
     var result = PtmQtlCore.SitePairs(data);
 
     Directory.CreateDirectory(outDir);
