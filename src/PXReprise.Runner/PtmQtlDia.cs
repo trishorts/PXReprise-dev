@@ -39,7 +39,11 @@ public enum LibraryLocalization
 /// isomers, phosphorylation on S and on T included), are all left out: DIA may give one peak to both.</para>
 /// <para><b>Occupancy (D93 B).</b> mzLib's <see cref="SiteOccupancyCalculator"/> over the observations, per run, written as
 /// the stored cells the engines read: a site covered with its modified form never seen is a covered-zero, as
-/// MetaMorpheus writes from 1.1.13 on. S2c's site rule applies; S2d and S2e are not applied in the trial.</para>
+/// MetaMorpheus writes from 1.1.13 on.</para>
+/// <para><b>Artefact rules.</b> S2c (trypsin's gate, never lifted: the library's peptides come from searches of several
+/// releases), S2d (b) (the label's mass from mzLib's registry) and S2e, each reading every placed entry, admitted or not,
+/// with an entry's passing rows as S2e's PSMs. S2d (a) needs a deposit's cysteine class from the operator's list, which
+/// the trial does not take.</para>
 /// </remarks>
 public static class PtmQtlDia
 {
@@ -190,14 +194,15 @@ public static class PtmQtlDia
         var isomer = isomeric.SelectMany(g => g).ToHashSet(StringComparer.Ordinal);
         counts["positional isomer groups (left out)"] = isomeric.Count;
 
-        // One decision per full sequence, so that every run of an entry enters or none does.
+        // One decision per full sequence, so that every run of an entry enters or none does. Every entry is placed on its
+        // protein first: the artefact rules read every placed entry as evidence, admitted or not (more evidence only
+        // leaves more out, the safer error).
+        var placeOf = new Dictionary<string, (string Protein, int Start, int End, char? Previous)?>(StringComparer.Ordinal);
         var admitted = new Dictionary<string, (string Protein, int Start, int End, char? Previous)?>(StringComparer.Ordinal);
         foreach (var g in passing.GroupBy(r => r.FullSequence, StringComparer.Ordinal))
         {
             var full = g.Key;
             string? reason = null;
-            var accessions = g.SelectMany(r => r.ProteinAccession.Split('|', StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.Ordinal).ToList();
-            var baseSequence = g.First().BaseSequence;
             if (Biological(full))
             {
                 if (isomer.Contains(full)) reason = "a positional isomer of another entry";
@@ -207,21 +212,23 @@ public static class PtmQtlDia
                     else if (!a.Admits(rule)) reason = $"the {rule.ToString().ToLowerInvariant()} localization rule";
                 }
             }
+            var accessions = g.SelectMany(r => r.ProteinAccession.Split('|', StringSplitOptions.RemoveEmptyEntries)).Distinct(StringComparer.Ordinal).ToList();
+            var baseSequence = g.First().BaseSequence;
+            string? unplaced = null;
             (string, int, int, char?)? place = null;
-            if (reason is null)
+            if (accessions.Count != 1) unplaced = "several protein accessions";
+            else if (!proteins.TryGetValue(accessions[0], out var sequence)) unplaced = "accession not in the search's databases";
+            else
             {
-                if (accessions.Count != 1) reason = "several protein accessions";
-                else if (!proteins.TryGetValue(accessions[0], out var sequence)) reason = "accession not in the search's databases";
-                else
-                {
-                    var at = sequence.IndexOf(baseSequence, StringComparison.Ordinal);
-                    if (at < 0) reason = "base sequence not in its protein";
-                    else if (sequence.IndexOf(baseSequence, at + 1, StringComparison.Ordinal) >= 0) reason = "base sequence twice in its protein";
-                    else place = (accessions[0], at + 1, at + baseSequence.Length, at > 0 ? (char?)sequence[at - 1] : null);
-                }
+                var at = sequence.IndexOf(baseSequence, StringComparison.Ordinal);
+                if (at < 0) unplaced = "base sequence not in its protein";
+                else if (sequence.IndexOf(baseSequence, at + 1, StringComparison.Ordinal) >= 0) unplaced = "base sequence twice in its protein";
+                else place = (accessions[0], at + 1, at + baseSequence.Length, at > 0 ? (char?)sequence[at - 1] : null);
             }
+            placeOf[full] = place;
+            reason ??= unplaced;
             if (reason is not null) Count(counts, $"entries left out: {reason}");
-            admitted[full] = place;
+            admitted[full] = reason is null ? place : null;
         }
         counts["entries admitted"] = admitted.Values.Count(v => v is not null);
 
@@ -263,9 +270,56 @@ public static class PtmQtlDia
         }).ToList();
         foreach (var s in stored.GroupBy(c => c.State)) counts[$"occupancy cells: {s.Key}"] = s.LongCount();
 
+        // S2c (D60): trypsin's gate, never lifted, since the library's peptides come from searches of several releases.
+        // Read over every placed entry, as S2c reads every observation.
+        var evidence = placeOf.Where(kv => kv.Value is not null)
+            .Select(kv => (Full: kv.Key, kv.Value!.Value.Protein, kv.Value!.Value.Start, kv.Value!.Value.End)).ToList();
         var gate = new PtmQtlRules.S2cGate(protease, "Full", null, Lifted: false, cuts);
-        var excluded = PtmQtlRules.BlockedSites(observations, gate);
-        counts["S2c sites"] = excluded.Count;
+        var excluded = PtmQtlRules.BlockedSites(evidence.Select(e => new PeptidoformObservation("any", e.Full, e.Protein, e.Start, e.End, double.NaN)), gate);
+
+        // S2d (b): a biological modification over-represented on Cys-containing entries whose mass is a cysteine label's
+        // less carbamidomethyl; its sites that a Cys-containing entry carries it on are left out. The mass is mzLib's.
+        var sites = stored.Select(c => (c.Protein, c.Position, c.Modification)).ToHashSet();
+        foreach (var s in PtmQtlRules.Screen(fulls.Select(f => (PtmQtlRules.Parse(f).Base, f))).Where(s => s.Flag))
+        {
+            if (Mods.GetModification(s.Name)?.MonoisotopicMass is not double mass)
+            {
+                Count(counts, $"S2d (b) flagged, no mass in mzLib (not matched): {s.Name}");
+                continue;
+            }
+            var label = PtmQtlRules.LabelOf(mass);
+            Count(counts, $"S2d (b) flagged: {s.Name} ({(label is null ? "no cysteine label's mass" : label)})");
+            if (label is null) continue;
+            excluded.AddRange(PtmQtlRules.CarriedSites(evidence.Where(e => PtmQtlRules.Parse(e.Full).Base.Contains('C')).Select(e => (e.Protein, e.Start, e.Full)),
+                s.Name, label, sites));
+        }
+
+        // S2e: a methyl-K/R site whose entries mostly also carry a carbamyl is carbamidomethyl. No search in the library's
+        // chain offers carbamidomethyl on Met, Lys and the N-terminus, so it applies. Each entry counts its passing rows.
+        var rowsOf = passing.GroupBy(r => r.FullSequence, StringComparer.Ordinal).ToDictionary(g => g.Key, g => (long)g.Count(), StringComparer.Ordinal);
+        var methylInput = new List<(string, string, int, long)>();
+        var unimodOf = new Dictionary<(string, int, string), string>();
+        foreach (var e in evidence)
+        {
+            if (PtmQtlRules.UnimodForm(e.Full) is not { } proforma)
+            {
+                Count(counts, "S2e: entries with no Unimod form (not read)");
+                continue;
+            }
+            methylInput.Add((proforma, e.Protein, e.Start, rowsOf[e.Full]));
+            var byIndex = PtmQtlRules.ParseProforma(proforma).Modifications.GroupBy(m => m.Index).Where(g => g.Count() == 1)
+                .ToDictionary(g => g.Key, g => g.Single().Accession);
+            foreach (var m in PtmQtlRules.Parse(e.Full).Modifications)
+                if (byIndex.TryGetValue(m.Position - 1 < 0 ? -1 : m.Position - 1, out var accession))
+                    unimodOf[(e.Protein, e.Start + Math.Max(m.Position, 1) - 1, PtmQtlCore.IdWithMotif(m.Name))] = accession;
+        }
+        var methylSites = PtmQtlRules.MethylSites(methylInput);
+        counts["S2e methyl-K/R sites"] = methylSites.Count;
+        counts["S2e methyl-K/R sites carbamyl-carried"] = methylSites.Count(s => s.Share >= PtmQtlRules.S2eShare);
+        excluded.AddRange(PtmQtlRules.CarbamylSites(methylSites, stored.Select(c => (c.Protein, c.Position, c.Residue, c.Modification))
+            .Distinct().Where(c => unimodOf.ContainsKey((c.Protein, c.Position, c.Modification)))
+            .Select(c => (c.Protein, c.Position, c.Residue, c.Modification, unimodOf[(c.Protein, c.Position, c.Modification)]))));
+        foreach (var r in excluded.GroupBy(e => e.Rule)) counts[$"{r.Key} sites"] = r.LongCount();
 
         var runToSample = depth.Keys.ToDictionary(r => r, r => r, StringComparer.Ordinal);
         var dataset = new PtmQtlDataset(datasetId, species, observations, stored, runToSample, new Dictionary<string, string>(), Enriched: false)

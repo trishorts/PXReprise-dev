@@ -25,8 +25,45 @@ public class PtmQtlDiaTests
         new($"{run}.raw", full, PtmQtlRules.Parse(full).Base, charge, protein, label, runQ, globalQ, quantity, null);
 
     private static (PtmQtlDataset Dataset, Dictionary<string, long> Counts) Read(IEnumerable<Row> rows,
-        Dictionary<string, PtmQtlDia.AmbiguityCounts>? ambiguity = null, LibraryLocalization rule = LibraryLocalization.Unchecked) =>
-        PtmQtlDia.Read("DIA1", "Homo sapiens", rows.ToList(), Proteins, ambiguity, rule, "1.1.16");
+        Dictionary<string, PtmQtlDia.AmbiguityCounts>? ambiguity = null, LibraryLocalization rule = LibraryLocalization.Unchecked,
+        IReadOnlyDictionary<string, string>? proteins = null) =>
+        PtmQtlDia.Read("DIA1", "Homo sapiens", rows.ToList(), proteins ?? Proteins, ambiguity, rule, "1.1.16");
+
+    [Test]
+    public void S2dBLeavesOutAnUndeclaredLabelsSitesOnCysContainingEntries()
+    {
+        // Crotonyl-K is NEM less carbamidomethyl (S2d): over-represented on Cys-containing entries, its sites go.
+        const string Crot = "[Common Biological:Crotonylation on K]";
+        var cys = "ADEFHILNQS".Select(x => $"PCK{x}R").ToList();
+        var plain = Enumerable.Range(0, 30).Select(i => $"W{(char)('A' + i % 26)}{(char)('A' + i / 26)}WR").ToList();
+        var proteins = new Dictionary<string, string>(StringComparer.Ordinal) { ["P5"] = "M" + string.Concat(cys) + string.Concat(plain) };
+        var rows = cys.SelectMany(b => new[] { R("r1", b, "P5", 100), R("r1", b.Insert(3, Crot), "P5", 10) })
+            .Concat(plain.Select(b => R("r1", b, "P5", 100))).ToList();
+        var (data, counts) = Read(rows, proteins: proteins);
+
+        Assert.That(counts.Keys, Has.Some.StartsWith("S2d (b) flagged: Common Biological:Crotonylation on K (NEM"));
+        Assert.That(data.Excluded.Where(e => e.Rule == PtmQtlRules.S2dB).Select(e => (e.Position, e.Modification)),
+            Is.EquivalentTo(Enumerable.Range(0, 10).Select(i => (2 + 5 * i + 2, (string?)"Crotonylation on K")))); // the K is each peptide's third residue
+    }
+
+    [Test]
+    public void S2eLeavesOutAMethylSiteWhoseEntriesMostlyCarryACarbamyl()
+    {
+        // P6 = M K G K L K E R: GKLKER is residues 3-8, its first K residue 4.
+        const string Me = "[Common Biological:Methylation on K]", Cb = "[Common Artifact:Carbamyl on K]";
+        var proteins = new Dictionary<string, string>(StringComparer.Ordinal) { ["P6"] = "MKGKLKER" };
+        var rows = new List<Row>();
+        foreach (var run in new[] { "r1", "r2", "r3" })
+            rows.AddRange([R(run, "GKLKER", "P6", 100), R(run, $"GK{Me}LK{Cb}ER", "P6", 10)]);
+        rows.Add(R("r1", $"GK{Me}LKER", "P6", 10));
+        var (data, counts) = Read(rows, proteins: proteins);
+
+        // Three of the four rows placing the methyl also carry a carbamyl.
+        Assert.That(counts["S2e methyl-K/R sites carbamyl-carried"], Is.EqualTo(1));
+        Assert.That(data.Excluded.Where(e => e.Rule == PtmQtlRules.S2e).Select(e => (e.Protein, e.Position, e.Modification)),
+            Is.EqualTo(new[] { ("P6", 4, (string?)"Methylation on K") }));
+        Assert.That(data.Excluded.Single(e => e.Rule == PtmQtlRules.S2e).Reason, Does.Contain("75 % of 4"));
+    }
 
     private static PtmQtlDia.AmbiguityCounts Levels(long l1 = 0, long l2A = 0, long l3 = 0, long l2B = 0) =>
         new(new Dictionary<string, long>(StringComparer.Ordinal) { ["1"] = l1, ["2A"] = l2A, ["2B"] = l2B, ["3"] = l3 });
