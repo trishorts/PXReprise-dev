@@ -153,6 +153,37 @@ public static class PtmQtlDia
     /// <summary>A run's key: its file name without the extension.</summary>
     public static string RunOf(string fileName) => Path.GetFileNameWithoutExtension(fileName);
 
+    /// <summary>The <c>ptm_pairs</c> rows the trial writes by default: every type P row and every tested type A row,
+    /// overlapping ones included (flagged, as in the full table). An untested type A pair carries no statistic and
+    /// enters no q-value (mzLib's Benjamini-Hochberg counts finite p-values only), so leaving it out changes no number
+    /// in the rows kept; it is counted instead, by mzLib's reason and by same or different protein.</summary>
+    public static (List<Row> Rows, Dictionary<string, long> Untested) TestedPairs(SitePairsResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        if (result.Rows.Count != result.Pairs.Count)
+            throw new RunnerException($"site_pairs gave {result.Rows.Count} rows for {result.Pairs.Count} pairs");
+        var rows = new List<Row>();
+        var untested = new Dictionary<string, long>(StringComparer.Ordinal);
+        for (var i = 0; i < result.Rows.Count; i++)
+        {
+            var p = result.Pairs[i].Pair;
+            if (p.ResultType != PairResultType.A || p.TestStatus == PairTestStatus.Tested)
+            {
+                rows.Add(result.Rows[i]);
+                continue;
+            }
+            var reason = p.TestStatus switch
+            {
+                PairTestStatus.TooFewSharedRuns => $"fewer than {PtmPairEngine.MinRunsForRunLevel} shared runs",
+                PairTestStatus.BothSitesMostlyBounds => "both sites a bound in most shared runs",
+                PairTestStatus.NotEstimable => "not estimable (too few complete runs, a constant site, or depth carrying a site)",
+                var other => other?.ToString() ?? "no test status",
+            };
+            Count(untested, $"type A untested, {(p.SiteA.ProteinAccession == p.SiteB.ProteinAccession ? "same protein" : "different proteins")}: {reason}");
+        }
+        return (rows, untested);
+    }
+
     /// <summary>The trial's dataset (see the class remarks), and what each step left out.</summary>
     /// <param name="ambiguity">The library's ambiguity counts; required unless <paramref name="rule"/> is
     /// <see cref="LibraryLocalization.Unchecked"/>.</param>
@@ -170,6 +201,25 @@ public static class PtmQtlDia
             throw new RunnerException($"{datasetId}: S2c is defined only for a protease that cuts after K or R; '{protease}' is not one (D60)");
 
         var counts = new Dictionary<string, long>(StringComparer.Ordinal) { ["precursor rows"] = rows.Count };
+        // QuantProject's DEF-DIA-KIND (DATA-DEFINITIONS v3.38). A file with no quantity states (MetaMorpheus 1.1.16):
+        // a blank quantity is NotLooked, an identification without a quantity, never a zero, and the rows are counted.
+        // A file with states on some rows is refused where a blank quantity has a blank state (the writer is broken,
+        // not old), and any file where a quantity is not finite and above 0, or carries a state that has no value.
+        var hasKinds = rows.Any(r => r.Kind is not null);
+        foreach (var r in rows)
+        {
+            if (r.Quantity is { } q)
+            {
+                if (r.Kind is not (null or PrecursorQuantityKind.Value))
+                    throw new RunnerException($"{datasetId}: '{r.FullSequence}' in {r.FileName} has quantity {q} with state {r.Kind} (DEF-DIA-KIND)");
+                if (!(double.IsFinite(q) && q > 0))
+                    throw new RunnerException($"{datasetId}: '{r.FullSequence}' in {r.FileName} has quantity {q}, which is not finite and above 0 (DEF-DIA-KIND)");
+            }
+            else if (hasKinds && r.Kind is null)
+                throw new RunnerException($"{datasetId}: '{r.FullSequence}' in {r.FileName} has a blank quantity and a blank state in a file that carries states (DEF-DIA-KIND)");
+        }
+        if (!hasKinds)
+            counts["precursor rows with a blank quantity, read as NotLooked (the file carries no quantity states, DEF-DIA-KIND)"] = rows.Count(r => r.Quantity is null);
         var depth = new Dictionary<string, long>(StringComparer.Ordinal);
         var passing = new List<PrecursorRow>();
         foreach (var r in rows)

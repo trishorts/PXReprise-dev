@@ -200,6 +200,77 @@ public class PtmQtlDiaTests
     }
 
     [Test]
+    public void OnlyTestedPairsAreWrittenAndTheUntestedAreCountedByReason()
+    {
+        // A (P1 S5) and B (P2 T5) in all 12 runs; C (P4 S5, SASSPEK is residues 3-9) in 9 of them, which is 70 % of 12
+        // rounded up, so C enters, but its pairs share 9 runs, under the 10 a partial correlation needs.
+        const string C0 = "SASSPEK", C1 = "SAS[" + PhS + "]SPEK";
+        int[] fillers = [3, 7, 2, 9, 4, 8, 1, 6, 5, 10, 3, 7];
+        var rows = new List<Row>();
+        for (var i = 0; i < 12; i++)
+        {
+            var run = $"r{i:00}";
+            double fa = 0.10 + 0.05 * i, fb = 0.20 + 0.04 * i, fc = 0.15 + 0.07 * (i % 4);
+            rows.AddRange([R(run, A0, "P1", (1 - fa) * 1000), R(run, A1, "P1", fa * 1000), R(run, B0, "P2", (1 - fb) * 1000), R(run, B1, "P2", fb * 1000)]);
+            if (i < 9) rows.AddRange([R(run, C0, "P4", (1 - fc) * 1000), R(run, C1, "P4", fc * 1000)]);
+            for (var k = 0; k < fillers[i]; k++) rows.Add(R(run, $"FILLER{k}K", "P7", 10));
+        }
+        var (data, _) = Read(rows);
+        var result = PtmQtlCore.SitePairs(data);
+        Assert.That(result.Rows.Count(r => (string?)r["result_type"] == "A"), Is.EqualTo(3));
+
+        var (tested, untested) = PtmQtlDia.TestedPairs(result);
+
+        Assert.That(tested, Has.Count.EqualTo(1));
+        Assert.That(((string?)tested[0]["feature_key_a"], (string?)tested[0]["feature_key_b"]),
+            Is.EqualTo(("P1:S5:Common Biological:Phosphorylation on S", "P2:T5:Common Biological:Phosphorylation on T")));
+        Assert.That(untested, Is.EqualTo(new Dictionary<string, long> { ["type A untested, different proteins: fewer than 10 shared runs"] = 2 }));
+        // The untested pairs never entered the q-value: with them counted, q would be 3 p.
+        var (p, q) = ((double)tested[0]["p"]!, (double)tested[0]["q"]!);
+        Assert.That(double.IsFinite(p) && double.IsFinite(q), Is.True);
+        Assert.That(q, Is.EqualTo(p));
+    }
+
+    [Test]
+    public void AFileWithNoQuantityStatesReadsABlankQuantityAsNotLooked()
+    {
+        var (data, counts) = Read([R("r1", A0, "P1", 300), R("r1", A1, "P1", null), R("r2", A0, "P1", null)]);
+
+        Assert.That(counts["precursor rows with a blank quantity, read as NotLooked (the file carries no quantity states, DEF-DIA-KIND)"], Is.EqualTo(2));
+        // Identified, not quantified: the modified form beside a quantified covering form is a floor, never a zero.
+        Assert.That(data.Occupancy.Single(c => c.Run == "r1").State, Is.EqualTo("floor"));
+    }
+
+    [Test]
+    public void AFileWithQuantityStatesNeedsAStateOnEveryBlankQuantity()
+    {
+        var (_, counts) = Read([R("r1", A0, "P1", 300) with { Kind = MassSpectrometry.PrecursorQuantityKind.Value },
+            R("r1", A1, "P1", null) with { Kind = MassSpectrometry.PrecursorQuantityKind.NotLooked }]);
+        Assert.That(counts.Keys, Has.None.Contains("NotLooked"));
+
+        Assert.That(() => Read([R("r1", A0, "P1", 300) with { Kind = MassSpectrometry.PrecursorQuantityKind.Value }, R("r1", A1, "P1", null)]),
+            Throws.TypeOf<RunnerException>().With.Message.Contains("a blank quantity and a blank state"));
+    }
+
+    [TestCase(0.0, null, "not finite and above 0")]
+    [TestCase(double.NaN, null, "not finite and above 0")]
+    [TestCase(-5.0, MassSpectrometry.PrecursorQuantityKind.Value, "not finite and above 0")]
+    [TestCase(40.0, MassSpectrometry.PrecursorQuantityKind.BelowFloor, "with state BelowFloor")]
+    [TestCase(40.0, MassSpectrometry.PrecursorQuantityKind.NotLooked, "with state NotLooked")]
+    public void AQuantityMustBeAValue(double quantity, MassSpectrometry.PrecursorQuantityKind? kind, string message)
+    {
+        Assert.That(() => Read([R("r1", A0, "P1", 300), R("r1", A1, "P1", quantity) with { Kind = kind }]),
+            Throws.TypeOf<RunnerException>().With.Message.Contains(message));
+    }
+
+    [Test]
+    public void TestedPairsRefusesRowsThatDoNotMatchThePairs()
+    {
+        var result = new SitePairsResult([new PXReprise.Bundle.Row()], [], new Dictionary<string, long>());
+        Assert.That(() => PtmQtlDia.TestedPairs(result), Throws.TypeOf<RunnerException>());
+    }
+
+    [Test]
     public void TheFilesAreReadThroughMzLibsReaderAndTheSearchsOwnRecord()
     {
         var dir = Directory.CreateTempSubdirectory("ptmqtl-dia-");

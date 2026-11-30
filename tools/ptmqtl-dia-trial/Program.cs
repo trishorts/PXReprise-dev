@@ -6,9 +6,12 @@
 //
 // usage: dotnet run -c Release --project tools/ptmqtl-dia-trial -- --dataset <id> --precursors <AllDiaPrecursors.tsv>
 //          --out <dir> [--results <results.txt>] [--database <file>]... [--ambiguity <tsv>] [--rule strict|loose|unchecked]
-//          [--species <name>] [--engine-version <x.y.z>] [--protease trypsin]
+//          [--species <name>] [--engine-version <x.y.z>] [--protease trypsin] [--pairs tested|all]
 // --results gives the MetaMorpheus release and the databases the search loaded; --database and --engine-version
 // override them. --ambiguity is required unless --rule unchecked (which is never for a reported result).
+// --pairs tested (the default) writes every type P row and every tested type A row, and counts the untested type A
+// pairs in left_out.tsv by reason (PtmQtlDia.TestedPairs); q-values are the same either way. --pairs all writes every
+// candidate pair (1.72 M rows, 439 MB, for PXD050610's 2-run smoke search).
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -44,6 +47,8 @@ var engineVersion = One("--engine-version") ?? (resultsTxt is null ? null : PtmQ
 if (engineVersion is null) return Fail("the search's MetaMorpheus release is unknown: give --engine-version, or --results naming a release");
 var ambiguityPath = One("--ambiguity");
 if (ambiguityPath is null && rule != LibraryLocalization.Unchecked) return Fail($"--rule {rule.ToString()!.ToLowerInvariant()} needs --ambiguity");
+var pairsWritten = One("--pairs") ?? "tested";
+if (pairsWritten is not ("tested" or "all")) return Fail("--pairs is tested or all");
 
 try
 {
@@ -74,11 +79,15 @@ try
         foreach (var line in lines) w.WriteLine(string.Join('\t', line.Select(Cell)));
     }
 
+    var (tested, untested) = PtmQtlDia.TestedPairs(result);
+    var written = pairsWritten == "all" ? result.Rows : tested;
     var columns = result.Rows.FirstOrDefault()?.Keys.ToList() ?? [];
-    Write("ptm_pairs.tsv", columns, result.Rows.Select(r => columns.Select(c => r[c])));
+    Write("ptm_pairs.tsv", columns, written.Select(r => columns.Select(c => r[c])));
     Write("left_out.tsv", ["step", "reason", "n"],
         counts.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => new object?[] { "read", kv.Key, kv.Value })
-            .Concat(result.LeftOut.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => new object?[] { "site_pairs", kv.Key, kv.Value })));
+            .Concat(result.LeftOut.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => new object?[] { "site_pairs", kv.Key, kv.Value }))
+            .Concat(untested.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => new object?[]
+                { pairsWritten == "all" ? "site_pairs (written)" : "site_pairs (not written)", kv.Key, kv.Value })));
     Write("occupancy.tsv", ["run", "protein", "position", "residue", "site_type", "modification", "state", "fraction", "intensity_modified", "intensity_total", "unmodified_quantified"],
         data.Occupancy.Select(c => new object?[] { c.Run, c.Protein, c.Position, c.Residue.ToString(), c.SiteType, c.Modification, c.State,
             c.State == "quantified" ? c.Fraction : null, c.IntensityModified, c.IntensityTotal, c.UnmodifiedQuantified }));
@@ -107,15 +116,21 @@ try
         },
         ["mzlib"] = typeof(Quantification.PtmQtl.SiteOccupancyCalculator).Assembly.GetName().Version?.ToString(),
         ["runs"] = data.RunToSample.Count,
-        ["type_a_rows"] = result.Rows.Count(r => (string?)r["result_type"] == "A"),
+        ["pairs_written"] = pairsWritten == "all"
+            ? "all: every type A candidate pair, tested or not, and every type P row"
+            : "tested: every tested type A pair and every type P row; untested type A pairs are counted in left_out.tsv",
+        ["type_a_tested"] = tested.Count(r => (string?)r["result_type"] == "A"),
+        ["type_a_untested"] = untested.Values.Sum(),
         ["type_p_rows"] = result.Rows.Count(r => (string?)r["result_type"] == "P"),
+        ["ptm_pairs_rows"] = written.Count,
         ["depth_null"] = result.DepthNull is { } n ? new { real_calls = n.RealCalls, null_calls = n.NullCalls, share = double.IsFinite(n.Share) ? n.Share : (double?)null, depth_like = n.DepthLike } : null,
         ["started_utc"] = started.ToString("O", inv),
         ["seconds"] = (DateTime.UtcNow - started).TotalSeconds,
     };
     File.WriteAllText(Path.Combine(outDir, "run.json"), JsonSerializer.Serialize(record, new JsonSerializerOptions { WriteIndented = true }));
     Console.WriteLine($"{dataset}: {data.RunToSample.Count} runs, {data.Observations.Count} observations, {data.Occupancy.Count} occupancy cells; "
-        + $"{record["type_a_rows"]} type A and {record["type_p_rows"]} type P rows -> {outDir}");
+        + $"type A {record["type_a_tested"]} tested and {record["type_a_untested"]} untested, {record["type_p_rows"]} type P; "
+        + $"{written.Count} rows written ({pairsWritten}) -> {outDir}");
     return 0;
 }
 catch (RunnerException e)
