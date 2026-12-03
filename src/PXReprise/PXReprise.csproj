@@ -21,11 +21,11 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- 1.0.601 (the user, 2026-11-24: "we will also update the mzLib nuget in pxreprise"): the same mzLib as the
-         MetaMorpheus release that follows 1.1.15 (MetaMorpheus #2997), and the version datarepo's projects here use.
-         Was 1.0.600 (D84), two ahead of MetaMorpheus 1.1.15's 1.0.598; MetaMorpheus runs as its own process, so a
-         difference is never shared in one process. -->
-    <PackageReference Include="mzLib" Version="1.0.601" />
+    <!-- 1.0.602: QuantProject's ROBUSTSTAB (mzLib #1636, method diff-1.1) and DIFFSLOW (a protein with thousands of
+         peptide terms no longer stalls the differential stage; PXReprise G169: titin stalled aging's batch 39 h on
+         1.0.601). One ahead of MetaMorpheus's 1.0.601; MetaMorpheus runs as its own process, so a difference is never
+         shared in one process. Was 1.0.601 (the user, 2026-11-24), the same as the MetaMorpheus release after 1.1.15. -->
+    <PackageReference Include="mzLib" Version="1.0.602" />
     <PackageReference Include="Tomlyn" Version="2.10.1" />
   </ItemGroup>
 

@@ -19,15 +19,29 @@ A question can split a deposit by cohort: separate experiments on different anim
 differential stage takes a corrected SDRF that regroups a TMT search's files into the deposit's plexes, so a fractionated
 deposit searched with one plex per file gets its statistics from the stored search.
 
-**MetaMorpheus:** unchanged (1.1.16).
+**MetaMorpheus:** unchanged (1.1.16). The engine moves to mzLib 1.0.602, one ahead of MetaMorpheus's 1.0.601.
+MetaMorpheus runs as its own process, so the difference is never shared in one process.
 
-**Machine file:** no new key.
+**Machine file:** no new key. A pin that set `differential = false` because of the stall below can turn it back on.
 
 **Safe mid-batch?** Yes: swap the pin and its datarepo together, as usual. A question that splits by `cohort` loads only
 on this release and ingests only with its datarepo: write such a block once both are live, since a question the running
 pin cannot read stops the driver.
 
-**Adopting:** a swap only. No stored bundle id moves: `split_reason` is not content.
+**Adopting:** a swap only. No stored bundle id moves: `split_reason` is not content, and a differential stage is beside a
+bundle, not in it. Stages run from here are `diff-1.1`. Re-running stages delivered under `diff-1.0` is the operator's
+choice.
+
+- **mzLib 1.0.602: the differential stage is `diff-1.1`, and a large protein no longer stalls it.**
+  - **QuantProject's ROBUSTSTAB** (mzLib #1636) makes robust fits independent of row order; the method version is now
+    `diff-1.1`.
+  - **QuantProject's DIFFSLOW** absorbs a protein's peptide columns instead of building them as one dense matrix.
+    - **Before:** on 1.0.601, titin in a TMT heart deposit (6,942 peptide-in-run terms) held the stage for 39 h+
+      without finishing.
+    - **After:** the whole deposit's stage finishes in 53 min, with titin fitted in all 15 comparisons.
+    - **Numbers:** they move by rounding only (QuantProject's rules 2 and 3).
+  - **The tables' columns are unchanged** (57 in `DifferentialResults.tsv`, 10 in `DifferentialDecisions.tsv`), so
+    datarepo registers a `diff-1.1` stage as before. Only the version strings move.
 
 - **A deposit can be split by cohort** (`[splits.<acc>] by = "cohort"`; aging PXR-A241, 2026-12-03). It is for a deposit
   that holds separate experiments on different animals or donors. Searched whole, its groups would be compared across the
